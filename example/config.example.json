@@ -1,6 +1,6 @@
 {
   "urls": [
-    "https://example-store.myshopify.com/collections/all"
+    "https://<your-store>.myshopify.com/collections/all"
   ],
   "options": {
     "respectRobots": true,
