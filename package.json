@@ -1,0 +1,41 @@
+{
+  "name": "shopify-scraper",
+  "version": "0.1.0",
+  "description": "A general-purpose Shopify product scraper. Feed it collection URLs, get back a JSON array of products.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/types.d.ts",
+  "bin": {
+    "shopify-scraper": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "shopify",
+    "scraper",
+    "ecommerce",
+    "products",
+    "api",
+    "scraping"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "axios": "^1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^6.0.0",
+    "vitest": "^4.1.9"
+  }
+}

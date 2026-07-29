@@ -1,0 +1,14 @@
+{
+  "urls": [
+    "https://example-store.myshopify.com/collections/all"
+  ],
+  "options": {
+    "respectRobots": true,
+    "pageDelayMs": 3000,
+    "storeDelayMs": 5000,
+    "pageSize": 250,
+    "timeoutMs": 10000,
+    "includeTerms": [],
+    "excludeTerms": []
+  }
+}
