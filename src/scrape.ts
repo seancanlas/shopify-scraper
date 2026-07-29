@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { isAxiosError, AxiosError } from 'axios';
 import type {
   ScraperConfig,
   ScraperOptions,
@@ -10,23 +10,122 @@ import type {
 import { canFetchAsync } from './robots.js';
 import { filterProducts } from './filter.js';
 import { createLogger } from './logger.js';
+import { isPrivateIp } from './types.js';
+
+// Internal options type - all required except signal which can be undefined
+interface InternalOptions extends Omit<Required<ScraperOptions>, 'signal'> {
+  signal?: AbortSignal;
+}
 
 const DEFAULT_USER_AGENT = 'shopify-scraper/1.0';
 const DEFAULT_PAGE_SIZE = 250;
-const DEFAULT_TIMEOUT_MS = 10000;
-const DEFAULT_PAGE_DELAY_MS = 3000;
-const DEFAULT_STORE_DELAY_MS = 5000;
+const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_PAGE_DELAY_MS = 3_000;
+const DEFAULT_STORE_DELAY_MS = 5_000;
+const DEFAULT_MAX_CONTENT_LENGTH = 10_000_000; // 10MB
+const DEFAULT_MAX_REDIRECTS = 10;
+const DEFAULT_CONCURRENCY = 1;
+
+const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_ERROR_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
+const MAX_RETRIES = 3;
+const BASE_RETRY_DELAY_MS = 1_000;
+
+/**
+ * Validates a URL and extracts its origin, with SSRF protection.
+ * Throws on invalid URLs or private IP addresses.
+ */
+function getOrigin(url: string): string {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported protocol: ${parsed.protocol}`);
+  }
+  const hostname = parsed.hostname;
+  // Block private IPs
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname) && isPrivateIp(hostname)) {
+    throw new Error(`Access to private IP address blocked: ${hostname}`);
+  }
+  // Block localhost and metadata endpoints
+  if (hostname === 'localhost' || hostname === 'metadata' || hostname === 'metadata.google.internal') {
+    throw new Error(`Access to reserved hostname blocked: ${hostname}`);
+  }
+  return parsed.origin;
+}
+
+/**
+ * Determines if an error is retryable.
+ */
+function isRetryableError(err: unknown): boolean {
+  if (isAxiosError(err)) {
+    if (err.response?.status && RETRYABLE_STATUS_CODES.has(err.response.status)) return true;
+    if (err.code && RETRYABLE_ERROR_CODES.has(err.code)) return true;
+  }
+  return false;
+}
+
+/**
+ * Calculates exponential backoff delay with jitter.
+ */
+function getRetryDelay(attempt: number): number {
+  const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt);
+  const jitter = Math.random() * 0.3 * delay; // 0-30% jitter
+  return Math.floor(delay + jitter);
+}
+
+/**
+ * Executes an async function with retry logic for transient errors.
+ */
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  options: { maxRetries?: number; onRetry?: (err: unknown, attempt: number) => void },
+  signal?: AbortSignal,
+): Promise<T> {
+  const maxRetries = options.maxRetries ?? MAX_RETRIES;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxRetries && isRetryableError(err)) {
+        const delay = getRetryDelay(attempt);
+        if (options.onRetry) {
+          options.onRetry(err, attempt + 1);
+        }
+        await delayMs(delay, signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Promisified sleep with abort signal support.
+ */
+function delayMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        clearTimeout(timeout);
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }
+  });
+}
 
 /**
  * Scrapes a single Shopify collection URL and returns all products.
- *
- * Fetches `{url}/products.json?limit=N&page=M`, paginating until no more
- * products are returned. Respects robots.txt, applies term filtering, and
- * logs progress when a logger is provided.
  */
 async function scrapeCollection(
   collectionUrl: string,
-  options: Required<ScraperOptions>,
+  options: InternalOptions,
   urlErrors: ScrapeError[],
 ): Promise<{ products: ShopifyProduct[]; pagesFetched: number }> {
   const products: ShopifyProduct[] = [];
@@ -42,7 +141,14 @@ async function scrapeCollection(
   if (options.respectRobots) {
     const origin = getOrigin(baseUrl);
     options.logger.log(`Checking robots.txt for ${origin}...`);
-    const allowed = await canFetchAsync(origin, '/products.json', options.userAgent, options.timeoutMs);
+    const allowed = await canFetchAsync(
+      origin,
+      '/products.json',
+      options.userAgent,
+      options.timeoutMs,
+      options.failOnRobotsError,
+      options.logger,
+    );
     if (!allowed) {
       options.logger.warn(`Skipping ${baseUrl}: products.json disallowed by robots.txt`);
       return { products: [], pagesFetched: 0 };
@@ -51,13 +157,29 @@ async function scrapeCollection(
   }
 
   while (hasMore) {
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const url = `${productsBaseUrl}?limit=${options.pageSize}&page=${page}`;
 
     try {
-      const response = await axios.get<ShopifyProductsResponse>(url, {
-        timeout: options.timeoutMs,
-        headers: { 'User-Agent': options.userAgent },
-      });
+      const response = await withRetry(
+        () => axios.get<ShopifyProductsResponse>(url, {
+          timeout: options.timeoutMs,
+          headers: { 'User-Agent': options.userAgent },
+          maxRedirects: options.maxRedirects,
+          maxContentLength: options.maxContentLength,
+          ...(options.signal ? { signal: options.signal } : {}),
+        }),
+        {
+          maxRetries: MAX_RETRIES,
+          onRetry: (err, attempt) => {
+            const msg = isAxiosError(err) ? err.message : String(err);
+            options.logger.warn(`Retry ${attempt}/${MAX_RETRIES} for ${url}: ${msg}`);
+          },
+        },
+        options.signal,
+      );
 
       if (response.status === 404) {
         options.logger.log(`Page ${page} returned 404, stopping pagination`);
@@ -81,12 +203,20 @@ async function scrapeCollection(
         page++;
         if (hasMore) {
           options.logger.log(`Waiting ${options.pageDelayMs / 1000}s before next page...`);
-          await delay(options.pageDelayMs);
+          await delayMs(options.pageDelayMs, options.signal);
         }
       }
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      urlErrors.push({ url, message });
+      const axiosErr = isAxiosError(err) ? err : null;
+      const message = axiosErr?.message ?? (err instanceof Error ? err.message : String(err));
+      const scrapeError: ScrapeError = {
+        url,
+        message,
+        statusCode: axiosErr?.response?.status,
+        code: axiosErr?.code,
+        responseData: axiosErr?.response?.data,
+      };
+      urlErrors.push(scrapeError);
       options.logger.error(`Error fetching page ${page} of ${baseUrl}: ${message}`);
       break;
     }
@@ -96,38 +226,7 @@ async function scrapeCollection(
 }
 
 /**
- * Extracts the origin (scheme + host) from a full URL string.
- */
-function getOrigin(url: string): string {
-  try {
-    return new URL(url).origin;
-  } catch {
-    // If URL parsing fails, strip everything after the third slash
-    const parts = url.split('/');
-    return `${parts[0]}//${parts[2]}`;
-  }
-}
-
-/**
- * Promisified sleep.
- */
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-/**
  * Scrapes one or more Shopify collection URLs and returns all matching products.
- *
- * Each URL is expected to be a Shopify collection URL (e.g.
- * `https://mystore.com/collections/all`). The scraper appends
- * `/products.json` to fetch the Shopify API endpoint.
- *
- * The scraper handles pagination automatically, respects robots.txt (when
- * configured), and applies term-based filtering on title, description,
- * product type, and tags.
- *
- * @param config - Scraping configuration
- * @returns ScrapeResult containing products, stats, and any non-fatal errors
  */
 export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
   const urls = Array.isArray(config.urls) ? config.urls : [config.urls];
@@ -136,33 +235,78 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
     throw new Error('No URLs provided');
   }
 
-  const options: Required<ScraperOptions> = {
+  // Validate all URLs upfront
+  for (const url of urls) {
+    try {
+      new URL(url);
+    } catch {
+      throw new Error(`Invalid URL: ${url}`);
+    }
+  }
+
+  const options = {
     respectRobots: config.options?.respectRobots ?? true,
+    failOnRobotsError: config.options?.failOnRobotsError ?? false,
     userAgent: config.options?.userAgent ?? DEFAULT_USER_AGENT,
     pageDelayMs: config.options?.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS,
     storeDelayMs: config.options?.storeDelayMs ?? DEFAULT_STORE_DELAY_MS,
     includeTerms: config.options?.includeTerms ?? [],
     excludeTerms: config.options?.excludeTerms ?? [],
-    pageSize: config.options?.pageSize ?? DEFAULT_PAGE_SIZE,
+    pageSize: Math.min(config.options?.pageSize ?? DEFAULT_PAGE_SIZE, 250),
     timeoutMs: config.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    maxContentLength: config.options?.maxContentLength ?? DEFAULT_MAX_CONTENT_LENGTH,
+    maxRedirects: config.options?.maxRedirects ?? DEFAULT_MAX_REDIRECTS,
+    concurrency: config.options?.concurrency ?? DEFAULT_CONCURRENCY,
     logger: config.options?.logger ?? createLogger(),
+    signal: config.options?.signal,
   };
 
   const allProducts: ShopifyProduct[] = [];
   const errors: ScrapeError[] = [];
   let totalPagesFetched = 0;
 
-  for (let i = 0; i < urls.length; i++) {
-    const url = urls[i]!;
-    options.logger.log(`Processing URL ${i + 1} of ${urls.length}: ${url}`);
+  // Process URLs with optional concurrency
+  if (options.concurrency > 1 && urls.length > 1) {
+    const concurrency = Math.min(options.concurrency, urls.length);
+    const queue = [...urls];
+    const running = new Set<Promise<void>>();
 
-    const { products, pagesFetched } = await scrapeCollection(url, options, errors);
-    allProducts.push(...products);
-    totalPagesFetched += pagesFetched;
+    const processNext = async (): Promise<void> => {
+      if (queue.length === 0) return;
+      const url = queue.shift()!;
+      const p = (async () => {
+        options.logger.log(`Processing URL: ${url}`);
+        const { products, pagesFetched } = await scrapeCollection(url, options, errors);
+        allProducts.push(...products);
+        totalPagesFetched += pagesFetched;
+        if (options.storeDelayMs > 0 && queue.length > 0) {
+          options.logger.log(`Waiting ${options.storeDelayMs / 1000}s before next URL batch...`);
+          await delayMs(options.storeDelayMs, options.signal);
+        }
+      })();
+      running.add(p);
+      p.finally(() => running.delete(p));
+      if (running.size < concurrency) {
+        await processNext();
+      }
+    };
 
-    if (i < urls.length - 1) {
-      options.logger.log(`Waiting ${options.storeDelayMs / 1000}s before next URL batch...`);
-      await delay(options.storeDelayMs);
+    await Promise.all(Array.from({ length: concurrency }, () => processNext()));
+    await Promise.all(running);
+  } else {
+    // Sequential processing (original behavior)
+    for (let i = 0; i < urls.length; i++) {
+      const url = urls[i]!;
+      options.logger.log(`Processing URL ${i + 1} of ${urls.length}: ${url}`);
+
+      const { products, pagesFetched } = await scrapeCollection(url, options, errors);
+      allProducts.push(...products);
+      totalPagesFetched += pagesFetched;
+
+      if (i < urls.length - 1) {
+        options.logger.log(`Waiting ${options.storeDelayMs / 1000}s before next URL batch...`);
+        await delayMs(options.storeDelayMs, options.signal);
+      }
     }
   }
 

@@ -1,5 +1,39 @@
 import type { ShopifyProduct } from './types.js';
 
+const HTML_ENTITIES: Record<string, string> = {
+  '&': '&',
+  '<': '<',
+  '>': '>',
+  '"': '"',
+  '&apos;': "'",
+  '&nbsp;': ' ',
+  '&copy;': '©',
+  '&reg;': '®',
+  '&trade;': '™',
+};
+
+/**
+ * Decodes common HTML entities to their character equivalents.
+ */
+function decodeHtmlEntities(html: string): string {
+  return html.replace(/&(#?\w+);/g, (match, entity) => {
+    if (entity.startsWith('#')) {
+      const code = entity.startsWith('#x') || entity.startsWith('#X')
+        ? parseInt(entity.slice(2), 16)
+        : parseInt(entity.slice(1), 10);
+      return String.fromCodePoint(code);
+    }
+    return HTML_ENTITIES[entity] ?? match;
+  });
+}
+
+/**
+ * Strips HTML tags from a string and decodes HTML entities, leaving only text content.
+ */
+function stripHtml(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]*>/g, ''));
+}
+
 /**
  * Checks whether a product matches at least one term in the provided list.
  * Matches against title, description (text-stripped from HTML), product_type, and tags.
@@ -14,13 +48,6 @@ function matchesAnyTerm(product: ShopifyProduct, terms: string[]): boolean {
     .toLowerCase();
 
   return terms.some(term => fields.includes(term.toLowerCase()));
-}
-
-/**
- * Strips HTML tags from a string, leaving only text content.
- */
-function stripHtml(html: string): string {
-  return html.replace(/<[^>]*>/g, '');
 }
 
 /**

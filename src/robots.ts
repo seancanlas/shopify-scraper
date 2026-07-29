@@ -76,16 +76,21 @@ export function canFetch(
   return true;
 }
 
+import { createLogger } from './logger.js';
+
 /**
  * Fetches the robots.txt for a given origin and checks whether a path is allowed.
  *
  * Defaults to allowing the path if robots.txt cannot be fetched (e.g. 404 or network error).
+ * Set `failOnError` to throw on non-404 errors instead of failing open.
  */
 export async function canFetchAsync(
   origin: string,
   path: string,
   userAgent: string,
   timeoutMs?: number,
+  failOnError?: boolean,
+  logger?: ReturnType<typeof createLogger>,
 ): Promise<boolean> {
   try {
     const axios = (await import('axios')).default;
@@ -93,14 +98,29 @@ export async function canFetchAsync(
     const response = await axios.get<string>(robotsUrl, {
       timeout: timeoutMs ?? 5000,
       headers: { 'User-Agent': userAgent },
+      maxContentLength: 100_000, // 100KB limit for robots.txt
     });
     return canFetch(response.data, userAgent, path);
   } catch (err: unknown) {
-    const errorObj = err as { response?: { status?: number }; message?: string };
+    const hasResponse =
+      typeof err === 'object' &&
+      err !== null &&
+      'response' in err &&
+      typeof (err as { response?: { status?: number } }).response === 'object';
+    const status = hasResponse
+      ? (err as { response: { status?: number } }).response?.status
+      : undefined;
     // A 404 means no robots.txt — that's fine, allow everything.
-    // Any other error is also treated as "allowed" to be safe.
-    if (errorObj.response?.status !== 404) {
-      // Silently ignore — returning true is the safe default.
+    if (status === 404) {
+      return true;
+    }
+    // Any other error: log and decide based on failOnError
+    if (logger) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn(`Failed to fetch robots.txt from ${origin}: ${msg}`);
+    }
+    if (failOnError) {
+      throw err;
     }
     return true;
   }

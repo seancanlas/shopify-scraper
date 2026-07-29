@@ -4,10 +4,14 @@
   ],
   "options": {
     "respectRobots": true,
+    "failOnRobotsError": false,
     "pageDelayMs": 3000,
     "storeDelayMs": 5000,
     "pageSize": 250,
     "timeoutMs": 10000,
+    "maxContentLength": 10485760,
+    "maxRedirects": 10,
+    "concurrency": 1,
     "includeTerms": [],
     "excludeTerms": []
   }

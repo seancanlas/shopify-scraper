@@ -14,25 +14,30 @@ Usage:
   shopify-scraper --config <config.json>
 
 Options:
-  --urls <url>            Shopify collection URL (can be specified multiple times)
-  --config <file>         Path to JSON config file
-  --output <file>         Write JSON output to this file instead of stdout
-  --no-robots             Skip robots.txt check
-  --include <term>        Only include products matching this term (can be specified multiple times)
-  --exclude <term>        Exclude products matching this term (can be specified multiple times)
-  --page-size <n>         Products per page (default: 250, max: 250)
-  --page-delay <ms>       Delay between page requests (default: 3000)
-  --store-delay <ms>      Delay between URL batches (default: 5000)
-  --timeout <ms>          HTTP request timeout (default: 10000)
-  --user-agent <string>   Custom User-Agent header (default: shopify-scraper/1.0)
-  --help                  Show this help message
-  --version               Print version
+  --urls <url>              Shopify collection URL (can be specified multiple times)
+  --config <file>           Path to JSON config file
+  --output <file>           Write JSON output to this file instead of stdout
+  --no-robots               Skip robots.txt check
+  --fail-on-robots-error    Throw on robots.txt fetch errors (non-404) instead of failing open
+  --include <term>          Only include products matching this term (can be specified multiple times)
+  --exclude <term>          Exclude products matching this term (can be specified multiple times)
+  --page-size <n>           Products per page (default: 250, max: 250)
+  --page-delay <ms>         Delay between page requests (default: 3000)
+  --store-delay <ms>        Delay between URL batches (default: 5000)
+  --timeout <ms>            HTTP request timeout (default: 10000)
+  --max-content-length <b>  Maximum response body size in bytes (default: 10485760)
+  --max-redirects <n>       Maximum redirects to follow (default: 10)
+  --concurrency <n>         Concurrent URL batches to scrape (default: 1)
+  --user-agent <string>     Custom User-Agent header (default: shopify-scraper/1.0)
+  --help                    Show this help message
+  --version                 Print version
 
 Examples:
   shopify-scraper --urls "https://store.com/collections/all"
   shopify-scraper --urls "https://store.com/collections/all" --output products.json
   shopify-scraper --config scrape-config.json --output products.json
   shopify-scraper --urls "https://store.com/collections/all" --include "t-shirt" --exclude "hockey"
+  shopify-scraper --urls "https://store.com/collections/all" --concurrency 3
 `);
 }
 
@@ -43,12 +48,16 @@ interface CliArgs {
   config?: string;
   output?: string;
   noRobots?: boolean;
+  failOnRobotsError?: boolean;
   include?: string[];
   exclude?: string[];
   pageSize?: number;
   pageDelay?: number;
   storeDelay?: number;
   timeout?: number;
+  maxContentLength?: number;
+  maxRedirects?: number;
+  concurrency?: number;
   userAgent?: string;
 }
 
@@ -85,6 +94,9 @@ function parseArgs(argv: string[]): CliArgs {
       case '--no-robots':
         args.noRobots = true;
         break;
+      case '--fail-on-robots-error':
+        args.failOnRobotsError = true;
+        break;
       case '--page-size':
         args.pageSize = parseInt(argv[++i]!, 10);
         break;
@@ -97,6 +109,15 @@ function parseArgs(argv: string[]): CliArgs {
       case '--timeout':
         args.timeout = parseInt(argv[++i]!, 10);
         break;
+      case '--max-content-length':
+        args.maxContentLength = parseInt(argv[++i]!, 10);
+        break;
+      case '--max-redirects':
+        args.maxRedirects = parseInt(argv[++i]!, 10);
+        break;
+      case '--concurrency':
+        args.concurrency = parseInt(argv[++i]!, 10);
+        break;
       case '--user-agent':
         args.userAgent = argv[++i];
         break;
@@ -104,11 +125,27 @@ function parseArgs(argv: string[]): CliArgs {
         console.error(`Unknown argument: ${arg}`);
         printUsage();
         process.exit(1);
-      // Unreachable
     }
   }
 
   return args;
+}
+
+function sanitizeUserAgent(ua: string): string {
+  // Remove newlines and limit length to prevent header injection
+  return ua.replace(/[\r\n]/g, '').slice(0, 200);
+}
+
+function validateUrl(url: string): void {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Protocol must be http or https');
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid URL: ${url} (${msg})`);
+  }
 }
 
 async function main(): Promise<void> {
@@ -132,9 +169,16 @@ async function main(): Promise<void> {
 
   if (args.config) {
     const configPath = path.resolve(args.config);
-    const configFile = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-    urls = configFile.urls;
-    rawOptions = configFile.options ?? {};
+    let configFile: Record<string, unknown>;
+    try {
+      configFile = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`Error reading config file: ${message}`);
+      process.exit(1);
+    }
+    urls = configFile.urls as string[] | undefined;
+    rawOptions = (configFile.options ?? {}) as Record<string, unknown>;
   } else {
     urls = args.urls;
   }
@@ -145,13 +189,32 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // Validate URLs early
+  for (const url of urls) {
+    try {
+      validateUrl(url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Error: ${msg}`);
+      process.exit(1);
+    }
+  }
+
+  const userAgent = sanitizeUserAgent(
+    (args.userAgent ?? rawOptions.userAgent as string | undefined) ?? 'shopify-scraper/1.0'
+  );
+
   const options = {
     respectRobots: args.noRobots ? false : (rawOptions.respectRobots as boolean | undefined ?? true),
-    userAgent: (args.userAgent ?? rawOptions.userAgent as string | undefined) ?? 'shopify-scraper/1.0',
+    failOnRobotsError: args.failOnRobotsError ?? (rawOptions.failOnRobotsError as boolean | undefined ?? false),
+    userAgent,
     pageDelayMs: (args.pageDelay ?? rawOptions.pageDelayMs as number | undefined) ?? 3000,
     storeDelayMs: (args.storeDelay ?? rawOptions.storeDelayMs as number | undefined) ?? 5000,
-    pageSize: (args.pageSize ?? rawOptions.pageSize as number | undefined) ?? 250,
+    pageSize: Math.min((args.pageSize ?? rawOptions.pageSize as number | undefined) ?? 250, 250),
     timeoutMs: (args.timeout ?? rawOptions.timeoutMs as number | undefined) ?? 10000,
+    maxContentLength: (args.maxContentLength ?? rawOptions.maxContentLength as number | undefined) ?? 10_000_000,
+    maxRedirects: (args.maxRedirects ?? rawOptions.maxRedirects as number | undefined) ?? 10,
+    concurrency: (args.concurrency ?? rawOptions.concurrency as number | undefined) ?? 1,
     includeTerms: (args.include as string[] | undefined) ?? (rawOptions.includeTerms as string[] | undefined) ?? [],
     excludeTerms: (args.exclude as string[] | undefined) ?? (rawOptions.excludeTerms as string[] | undefined) ?? [],
     logger: createLogger(),

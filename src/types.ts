@@ -3,23 +3,60 @@ export interface ShopifyProduct {
   id: number;
   title: string;
   body_html: string;
+  vendor: string;
   product_type: string;
   tags: string | string[];
+  handle: string;
+  published_at: string | null;
+  created_at: string;
+  updated_at: string;
+  options: ShopifyOption[];
   variants: ShopifyVariant[];
   images: ShopifyImage[];
-  handle: string;
+  image: ShopifyImage | null;
+}
+
+/** Product option (e.g., Size, Color) with its values */
+export interface ShopifyOption {
+  id: number;
+  product_id: number;
+  name: string;
+  position: number;
+  values: string[];
 }
 
 export interface ShopifyVariant {
   id: number;
   title: string;
-  price: string | null;
+  option1: string | null;
+  option2: string | null;
+  option3: string | null;
+  sku: string;
+  price: string;
+  compare_at_price: string | null;
   available: boolean;
-  inventory_quantity: number | null;
+  requires_shipping: boolean;
+  taxable: boolean;
+  grams: number;
+  position: number;
+  product_id: number;
+  inventory_item_id: number;
+  inventory_management: string | null;
+  created_at: string;
+  updated_at: string;
+  featured_image: ShopifyImage | null;
 }
 
 export interface ShopifyImage {
+  id: number;
+  product_id: number;
+  position: number;
+  created_at: string;
+  updated_at: string;
+  variant_ids: number[];
   src: string;
+  width: number;
+  height: number;
 }
 
 /** Response from Shopify's /products.json endpoint */
@@ -31,6 +68,8 @@ export interface ShopifyProductsResponse {
 export interface ScraperOptions {
   /** Respect robots.txt before scraping (default: true) */
   respectRobots?: boolean;
+  /** If true, throw on robots.txt fetch errors instead of allowing (default: false) */
+  failOnRobotsError?: boolean;
   /** Custom User-Agent header sent with every request */
   userAgent?: string;
   /** Delay in milliseconds between page requests (default: 3000) */
@@ -45,8 +84,16 @@ export interface ScraperOptions {
   pageSize?: number;
   /** HTTP request timeout in milliseconds (default: 10000) */
   timeoutMs?: number;
+  /** Maximum response body size in bytes (default: 10MB) */
+  maxContentLength?: number;
+  /** Maximum number of redirects to follow (default: 10) */
+  maxRedirects?: number;
   /** Optional logger for progress output */
   logger?: Logger;
+  /** Number of concurrent URL batches to scrape (default: 1) */
+  concurrency?: number;
+  /** AbortSignal for cancellation */
+  signal?: AbortSignal;
 }
 
 /** Simple logger interface used throughout the scraper */
@@ -83,4 +130,31 @@ export interface ScrapeError {
   url: string;
   /** Error message */
   message: string;
+  /** HTTP status code if available */
+  statusCode?: number;
+  /** Axios error code (e.g., ECONNREFUSED, ETIMEDOUT) */
+  code?: string;
+  /** Response data if available */
+  responseData?: unknown;
+}
+
+/** Private IP ranges to block for SSRF protection */
+export const PRIVATE_IP_RANGES: Array<{ start: number; end: number }> = [
+  { start: ipToInt('10.0.0.0'), end: ipToInt('10.255.255.255') },           // 10.0.0.0/8
+  { start: ipToInt('172.16.0.0'), end: ipToInt('172.31.255.255') },         // 172.16.0.0/12
+  { start: ipToInt('192.168.0.0'), end: ipToInt('192.168.255.255') },       // 192.168.0.0/16
+  { start: ipToInt('169.254.0.0'), end: ipToInt('169.254.255.255') },       // 169.254.0.0/16 (link-local)
+  { start: ipToInt('127.0.0.0'), end: ipToInt('127.255.255.255') },         // 127.0.0.0/8 (loopback)
+  { start: ipToInt('0.0.0.0'), end: ipToInt('0.255.255.255') },             // 0.0.0.0/8
+];
+
+function ipToInt(ip: string): number {
+  return ip.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
+}
+
+export function isPrivateIp(hostname: string): boolean {
+  const ip = hostname.split(':')[0]; // Remove port if present
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
+  const intIp = ipToInt(ip);
+  return PRIVATE_IP_RANGES.some(range => intIp >= range.start && intIp <= range.end);
 }
