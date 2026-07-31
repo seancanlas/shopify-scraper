@@ -246,6 +246,8 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
 
   const options = {
     respectRobots: config.options?.respectRobots ?? true,
+    // Retained only because `InternalOptions` requires every `ScraperOptions`
+    // key. Nothing reads it — `onRobotsError` below is what reaches the fetch.
     failOnRobotsError: config.options?.failOnRobotsError ?? false,
     // `onRobotsError` supersedes the older boolean, which only ever expressed
     // throw-vs-deny and had no way to ask for fail-open.
@@ -274,12 +276,14 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
   if (options.concurrency > 1 && urls.length > 1) {
     const concurrency = Math.min(options.concurrency, urls.length);
     const queue = [...urls];
-    const running = new Set<Promise<void>>();
 
-    const processNext = async (): Promise<void> => {
-      if (queue.length === 0) return;
-      const url = queue.shift()!;
-      const p = (async () => {
+    // A fixed pool of workers draining a shared queue. Every worker promise is
+    // handed to Promise.all, which subscribes to all of them up front — so a
+    // rejection from one (an aborted signal, or `onRobotsError: 'throw'`) is
+    // always observed rather than surfacing as an unhandled rejection.
+    const worker = async (): Promise<void> => {
+      while (queue.length > 0) {
+        const url = queue.shift()!;
         options.logger.log(`Processing URL: ${url}`);
         const { products, pagesFetched } = await scrapeCollection(url, options, errors);
         allProducts.push(...products);
@@ -288,16 +292,10 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
           options.logger.log(`Waiting ${options.storeDelayMs / 1000}s before next URL batch...`);
           await delayMs(options.storeDelayMs, options.signal);
         }
-      })();
-      running.add(p);
-      p.finally(() => running.delete(p));
-      if (running.size < concurrency) {
-        await processNext();
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, () => processNext()));
-    await Promise.all(running);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
   } else {
     // Sequential processing (original behavior)
     for (let i = 0; i < urls.length; i++) {

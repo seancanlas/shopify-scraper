@@ -151,14 +151,32 @@ function patternToRegExp(pattern: string): RegExp {
   return new RegExp(`^${source}${anchored ? '$' : ''}`);
 }
 
-/** Pattern cache to avoid recompiling identical patterns. */
+/**
+ * Cache of compiled patterns, bounded because its keys come from remote
+ * robots.txt bodies: an unbounded map would grow for the lifetime of a
+ * long-running crawl, driven by third-party content.
+ *
+ * Eviction is LRU, which `Map`'s insertion ordering gives us for free — a
+ * re-inserted key moves to the back, so the oldest key is always first.
+ */
+const PATTERN_CACHE_LIMIT = 1_000;
 const patternCache = new Map<string, RegExp>();
 
 /** Gets a compiled RegExp for a pattern, using the cache. */
 function getPatternRegExp(pattern: string): RegExp {
   const cached = patternCache.get(pattern);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh recency so hot patterns survive eviction.
+    patternCache.delete(pattern);
+    patternCache.set(pattern, cached);
+    return cached;
+  }
+
   const re = patternToRegExp(pattern);
+  if (patternCache.size >= PATTERN_CACHE_LIMIT) {
+    const oldest = patternCache.keys().next().value;
+    if (oldest !== undefined) patternCache.delete(oldest);
+  }
   patternCache.set(pattern, re);
   return re;
 }
@@ -253,6 +271,26 @@ function normalisePolicy(value: RobotsErrorPolicy | boolean | undefined): Robots
  * Indeterminate policies are resolved by `onError`, which defaults to `'deny'`
  * (fail closed). See {@link RobotsErrorPolicy}.
  */
+export function canFetchAsync(
+  origin: string,
+  path: string,
+  userAgent: string,
+  timeoutMs?: number,
+  onError?: RobotsErrorPolicy,
+  logger?: ReturnType<typeof createLogger>,
+): Promise<boolean>;
+/**
+ * @deprecated Pass a {@link RobotsErrorPolicy} instead of a boolean — `true`
+ * maps to `'throw'` and `false` to `'deny'`.
+ */
+export function canFetchAsync(
+  origin: string,
+  path: string,
+  userAgent: string,
+  timeoutMs: number | undefined,
+  failOnError: boolean,
+  logger?: ReturnType<typeof createLogger>,
+): Promise<boolean>;
 export async function canFetchAsync(
   origin: string,
   path: string,
@@ -266,8 +304,9 @@ export async function canFetchAsync(
 
   /** Resolves an outcome we could not determine, per `policy`. */
   const indeterminate = (reason: string, cause: unknown): boolean => {
+    // `reason` already names the URL, so it stands alone as a message.
     if (policy === 'throw') {
-      throw cause instanceof Error ? cause : new Error(`${robotsUrl}: ${reason}`);
+      throw cause instanceof Error ? cause : new Error(reason);
     }
     const verdict = policy === 'allow' ? 'allowed' : 'disallowed';
     logger?.warn(`${reason}; treating as ${verdict}`);
