@@ -1,42 +1,164 @@
 /**
- * Parses a robots.txt file into a list of rules.
- * Each rule specifies which paths are disallowed for a given user-agent.
+ * robots.txt parsing following RFC 9309 (Robots Exclusion Protocol).
+ *
+ * Behaviours that a naive implementation tends to get wrong, handled here:
+ *
+ * - User-agent groups match by *product token*, not by comparing the whole
+ *   header. `User-agent: Googlebot` applies to a crawler sending
+ *   `Mozilla/5.0 (compatible; Googlebot/2.1; ...)`.
+ * - `Allow:` exists and routinely carves exceptions out of a broad `Disallow:`.
+ * - An empty `Disallow:` grants blanket permission to that group, and the group
+ *   still suppresses the `*` fallback even though it contributes no rules.
+ * - The most specific (longest) matching rule wins, with `Allow` breaking ties.
+ * - Paths may contain `*` wildcards and a `$` end anchor.
  */
-interface RobotsRule {
-  userAgent: string;
-  path: string;
+import { createLogger } from './logger.js';
+
+export type RobotsRuleType = 'allow' | 'disallow';
+
+export interface RobotsRule {
+  type: RobotsRuleType;
+  /** The path pattern exactly as written, e.g. `/private/` or `/*.pdf$`. */
+  pattern: string;
 }
 
-function parseRobotsTxt(robotsTxt: string): RobotsRule[] {
-  const lines = robotsTxt.split('\n');
-  let currentUserAgent: string | null = null;
-  const rules: RobotsRule[] = [];
+export interface RobotsGroup {
+  /** Lower-cased product tokens this group applies to, e.g. `['googlebot']`. */
+  userAgents: string[];
+  rules: RobotsRule[];
+  /** Seconds requested between requests, when the group specifies one. */
+  crawlDelay: number | null;
+}
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
+export interface RobotsTxt {
+  groups: RobotsGroup[];
+  /** Sitemap URLs, which are file-scoped rather than group-scoped. */
+  sitemaps: string[];
+}
 
-    const colonIndex = trimmed.indexOf(':');
+const WILDCARD = '*';
+
+/** Strips a trailing comment and surrounding whitespace. */
+function stripComment(line: string): string {
+  const hash = line.indexOf('#');
+  return (hash === -1 ? line : line.slice(0, hash)).trim();
+}
+
+export function parseRobots(robotsTxt: string | null | undefined): RobotsTxt {
+  const result: RobotsTxt = { groups: [], sitemaps: [] };
+  if (!robotsTxt) return result;
+
+  let current: RobotsGroup | null = null;
+  // Consecutive `User-agent:` lines share one group; the first non-agent
+  // directive closes the header, so a later agent line starts a new group.
+  let inHeader = false;
+
+  for (const rawLine of robotsTxt.split(/\r?\n/)) {
+    const line = stripComment(rawLine);
+    if (!line) continue;
+
+    const colonIndex = line.indexOf(':');
     if (colonIndex === -1) continue;
 
-    const key = trimmed.substring(0, colonIndex).trim().toLowerCase();
-    const value = trimmed.substring(colonIndex + 1).trim();
+    const field = line.slice(0, colonIndex).trim().toLowerCase();
+    const value = line.slice(colonIndex + 1).trim();
 
-    if (key === 'user-agent') {
-      currentUserAgent = value.toLowerCase();
-    } else if (key === 'disallow' && currentUserAgent && value) {
-      rules.push({ userAgent: currentUserAgent, path: value });
+    if (field === 'user-agent') {
+      if (!current || !inHeader) {
+        current = { userAgents: [], rules: [], crawlDelay: null };
+        result.groups.push(current);
+      }
+      if (value) current.userAgents.push(value.toLowerCase());
+      inHeader = true;
+      continue;
+    }
+
+    inHeader = false;
+
+    if (field === 'sitemap') {
+      if (value) result.sitemaps.push(value);
+      continue;
+    }
+    if (!current) continue;
+
+    if (field === 'allow' || field === 'disallow') {
+      // An empty value is meaningful but contributes no rule: `Disallow:` means
+      // "nothing is disallowed". The group's existence is what matters, since
+      // it stops the `*` group from applying.
+      if (value) current.rules.push({ type: field, pattern: value });
+      continue;
+    }
+
+    if (field === 'crawl-delay') {
+      const seconds = Number.parseFloat(value);
+      if (Number.isFinite(seconds) && seconds >= 0) current.crawlDelay = seconds;
     }
   }
 
-  return rules;
+  return result;
+}
+
+/**
+ * Picks the group governing `userAgent`, per RFC 9309 §2.2.1: the longest
+ * matching product token wins, falling back to the `*` group.
+ */
+export function selectGroup(robots: RobotsTxt, userAgent: string): RobotsGroup | null {
+  const ua = userAgent.toLowerCase();
+
+  let best: RobotsGroup | null = null;
+  let bestLength = -1;
+  let wildcard: RobotsGroup | null = null;
+
+  for (const group of robots.groups) {
+    for (const token of group.userAgents) {
+      if (token === WILDCARD) {
+        if (!wildcard) wildcard = group;
+        continue;
+      }
+      if (ua.includes(token) && token.length > bestLength) {
+        best = group;
+        bestLength = token.length;
+      }
+    }
+  }
+
+  return best ?? wildcard;
 }
 
 /**
  * Normalises a path so it always starts with '/'.
  */
 function normalisePath(path: string): string {
-  return path.startsWith('/') ? path : '/' + path;
+  const withSlash = path.startsWith('/') ? path : '/' + path;
+  try {
+    return decodeURIComponent(withSlash);
+  } catch {
+    return withSlash;
+  }
+}
+
+/** Compiles a robots path pattern, honouring `*` wildcards and the `$` anchor. */
+function patternToRegExp(pattern: string): RegExp {
+  const anchored = pattern.endsWith('$');
+  const body = anchored ? pattern.slice(0, -1) : pattern;
+
+  const source = normalisePath(body)
+    .split(WILDCARD)
+    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+
+  return new RegExp(`^${source}${anchored ? '$' : ''}`);
+}
+
+interface RuleMatch {
+  type: RobotsRuleType;
+  specificity: number;
+}
+
+function matchRule(rule: RobotsRule, path: string): RuleMatch | null {
+  if (!patternToRegExp(rule.pattern).test(path)) return null;
+  // RFC 9309 ranks by the length of the pattern, not the length of the match.
+  return { type: rule.type, specificity: rule.pattern.length };
 }
 
 /**
@@ -52,37 +174,66 @@ export function canFetch(
 ): boolean {
   if (!robotsTxt || !path) return true;
 
-  const rules = parseRobotsTxt(robotsTxt);
-  const normalisedPath = normalisePath(path);
-  const userAgentLower = userAgent.toLowerCase();
+  const group = selectGroup(parseRobots(robotsTxt), userAgent);
+  if (!group) return true;
 
-  // Collect rules specific to this user-agent, then wildcard rules as fallback.
-  const specificRules = rules
-    .filter(r => r.userAgent === userAgentLower)
-    .map(r => r.path);
+  const target = normalisePath(path);
 
-  const wildcardRules = rules
-    .filter(r => r.userAgent === '*')
-    .map(r => r.path);
-
-  const applicableRules = specificRules.length > 0 ? specificRules : wildcardRules;
-
-  for (const disallowed of applicableRules) {
-    if (disallowed === '/' || normalisedPath.startsWith(disallowed)) {
-      return false;
+  let winner: RuleMatch | null = null;
+  for (const rule of group.rules) {
+    const match = matchRule(rule, target);
+    if (!match) continue;
+    if (
+      !winner ||
+      match.specificity > winner.specificity ||
+      // Equally specific rules resolve in favour of Allow.
+      (match.specificity === winner.specificity && match.type === 'allow')
+    ) {
+      winner = match;
     }
   }
 
-  return true;
+  return winner ? winner.type === 'allow' : true;
 }
 
-import { createLogger } from './logger.js';
+/** The crawl delay that applies to `userAgent`, in seconds, if one is declared. */
+export function crawlDelayFor(
+  robotsTxt: string | null | undefined,
+  userAgent: string,
+): number | null {
+  if (!robotsTxt) return null;
+  return selectGroup(parseRobots(robotsTxt), userAgent)?.crawlDelay ?? null;
+}
+
+/** Sitemap URLs declared in robots.txt. */
+export function sitemapsFrom(robotsTxt: string | null | undefined): string[] {
+  return parseRobots(robotsTxt).sitemaps;
+}
+
+export type RobotsOutcome = 'parse' | 'allow-all' | 'disallow-all';
+
+/**
+ * How to treat a robots.txt response by status.
+ *
+ * A missing policy (404/410 and other 4xx) means the site published no
+ * restrictions. Anything that leaves the policy *unknown* — auth failures, rate
+ * limiting, or a server error — fails closed instead: a transient 502 is not
+ * permission to crawl a site that may well disallow it.
+ */
+export function robotsOutcomeForStatus(status: number): RobotsOutcome {
+  if (status >= 200 && status < 300) return 'parse';
+  if (status === 401 || status === 403 || status === 429) return 'disallow-all';
+  if (status >= 400 && status < 500) return 'allow-all';
+  return 'disallow-all';
+}
 
 /**
  * Fetches the robots.txt for a given origin and checks whether a path is allowed.
  *
- * Defaults to allowing the path if robots.txt cannot be fetched (e.g. 404 or network error).
- * Set `failOnError` to throw on non-404 errors instead of failing open.
+ * Fails **closed**: if the policy cannot be determined — an auth failure, rate
+ * limit, server error, or an unreachable host — this returns false rather than
+ * assuming permission. Only a genuine "no robots.txt" (404 and friends) allows
+ * everything. Set `failOnError` to throw on those cases instead.
  */
 export async function canFetchAsync(
   origin: string,
@@ -92,14 +243,23 @@ export async function canFetchAsync(
   failOnError?: boolean,
   logger?: ReturnType<typeof createLogger>,
 ): Promise<boolean> {
+  const robotsUrl = `${origin.replace(/\/+$/, '')}/robots.txt`;
   try {
     const axios = (await import('axios')).default;
-    const robotsUrl = `${origin.replace(/\/+$/, '')}/robots.txt`;
     const response = await axios.get<string>(robotsUrl, {
       timeout: timeoutMs ?? 5000,
       headers: { 'User-Agent': userAgent },
       maxContentLength: 100_000, // 100KB limit for robots.txt
     });
+
+    const outcome = robotsOutcomeForStatus(response.status ?? 200);
+    if (outcome === 'allow-all') return true;
+    if (outcome === 'disallow-all') {
+      logger?.warn(
+        `robots.txt at ${robotsUrl} returned ${response.status}; treating as disallowed`,
+      );
+      return false;
+    }
     return canFetch(response.data, userAgent, path);
   } catch (err: unknown) {
     const hasResponse =
@@ -110,18 +270,20 @@ export async function canFetchAsync(
     const status = hasResponse
       ? (err as { response: { status?: number } }).response?.status
       : undefined;
-    // A 404 means no robots.txt — that's fine, allow everything.
-    if (status === 404) {
+
+    // A 404 (or similar) means no robots.txt — that's fine, allow everything.
+    if (status !== undefined && robotsOutcomeForStatus(status) === 'allow-all') {
       return true;
     }
-    // Any other error: log and decide based on failOnError
+
+    // Anything else leaves the policy unknown.
     if (logger) {
       const msg = err instanceof Error ? err.message : String(err);
-      logger.warn(`Failed to fetch robots.txt from ${origin}: ${msg}`);
+      logger.warn(`Failed to fetch robots.txt from ${origin}: ${msg}; treating as disallowed`);
     }
     if (failOnError) {
       throw err;
     }
-    return true;
+    return false;
   }
 }
