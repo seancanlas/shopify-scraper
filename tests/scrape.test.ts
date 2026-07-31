@@ -1,6 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { scrape } from '../src/scrape.js';
-import type { ScraperConfig, ScrapeResult } from '../src/types.js';
+import { canFetchAsync } from '../src/robots.js';
+import type { ScraperConfig, ScrapeResult, ScraperOptions } from '../src/types.js';
+
+vi.mock('../src/robots.js', () => ({
+  canFetchAsync: vi.fn(),
+}));
 
 describe('scrape', () => {
   it('throws when no URLs are provided', async () => {
@@ -75,5 +80,61 @@ describe('scrape', () => {
 
     const result = await scrape(config);
     expect(Array.isArray(result.products)).toBe(true);
+  });
+});
+
+describe('scrape — robots error policy wiring', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /**
+   * Runs a scrape that stops at the robots check and reports the policy handed
+   * to `canFetchAsync`. Returning false skips the store, so nothing hits the
+   * network.
+   */
+  async function policyPassedTo(options: ScraperOptions): Promise<unknown> {
+    vi.mocked(canFetchAsync).mockResolvedValue(false);
+    await scrape({
+      urls: ['https://example.com/collections/all'],
+      options: { respectRobots: true, ...options },
+    });
+    expect(canFetchAsync).toHaveBeenCalledTimes(1);
+    return vi.mocked(canFetchAsync).mock.calls[0]![4];
+  }
+
+  it("defaults to 'deny' when neither option is set", async () => {
+    expect(await policyPassedTo({})).toBe('deny');
+  });
+
+  it('forwards an explicit policy unchanged', async () => {
+    expect(await policyPassedTo({ onRobotsError: 'allow' })).toBe('allow');
+    vi.clearAllMocks();
+    expect(await policyPassedTo({ onRobotsError: 'throw' })).toBe('throw');
+  });
+
+  it("maps the legacy failOnRobotsError: true to 'throw'", async () => {
+    expect(await policyPassedTo({ failOnRobotsError: true })).toBe('throw');
+  });
+
+  it("maps the legacy failOnRobotsError: false to 'deny'", async () => {
+    expect(await policyPassedTo({ failOnRobotsError: false })).toBe('deny');
+  });
+
+  it('lets onRobotsError win over a conflicting failOnRobotsError', async () => {
+    // The whole point of the new option: 'allow' must not be overridden by a
+    // boolean that has no way to express fail-open.
+    expect(await policyPassedTo({ onRobotsError: 'allow', failOnRobotsError: true })).toBe('allow');
+  });
+
+  it('skips the store without fetching when robots disallows', async () => {
+    vi.mocked(canFetchAsync).mockResolvedValue(false);
+    const result = await scrape({
+      urls: ['https://example.com/collections/all'],
+      options: { respectRobots: true },
+    });
+    expect(result.pagesFetched).toBe(0);
+    expect(result.products).toEqual([]);
+    expect(result.errors).toEqual([]);
   });
 });

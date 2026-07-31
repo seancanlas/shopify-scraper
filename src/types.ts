@@ -72,7 +72,10 @@ export interface ShopifyProductsResponse {
  *   a site that may well disallow it.
  * - `'allow'` fails open. Choose this when a flaky robots.txt fetch silently
  *   dropping a target is worse than the occasional over-fetch — for example a
- *   recurring job that would treat a skipped site's records as deleted.
+ *   recurring job that would treat a skipped site's records as deleted. Note
+ *   that "indeterminate" also covers 401, 403, and 429: opting in means
+ *   crawling through an access denial or a server asking you to slow down, not
+ *   just through a 502.
  * - `'throw'` re-raises, leaving the decision to the caller.
  *
  * This governs *indeterminate* outcomes only. A genuine "no robots.txt" (404

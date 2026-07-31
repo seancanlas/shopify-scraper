@@ -2,6 +2,7 @@
 export { scrape } from './scrape.js';
 export type {
   ShopifyProduct,
+  ShopifyOption,
   ShopifyVariant,
   ShopifyImage,
   ShopifyProductsResponse,

@@ -2,6 +2,7 @@
 
 import { scrape } from './scrape.js';
 import { createLogger } from './logger.js';
+import type { RobotsErrorPolicy } from './types.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -18,7 +19,11 @@ Options:
   --config <file>           Path to JSON config file
   --output <file>           Write JSON output to this file instead of stdout
   --no-robots               Skip robots.txt check
-  --fail-on-robots-error    Throw on robots.txt fetch errors (non-404) instead of failing open
+  --on-robots-error <mode>  How to treat an indeterminate robots.txt fetch — an auth
+                            failure, rate limit, server error, or unreachable host:
+                            allow (crawl anyway), deny (skip the store), or throw
+                            (abort). A genuine 404 always allows. (default: deny)
+  --fail-on-robots-error    Deprecated alias for --on-robots-error throw
   --include <term>          Only include products matching this term (can be specified multiple times)
   --exclude <term>          Exclude products matching this term (can be specified multiple times)
   --page-size <n>           Products per page (default: 250, max: 250)
@@ -49,6 +54,7 @@ interface CliArgs {
   output?: string;
   noRobots?: boolean;
   failOnRobotsError?: boolean;
+  onRobotsError?: RobotsErrorPolicy;
   include?: string[];
   exclude?: string[];
   pageSize?: number;
@@ -59,6 +65,15 @@ interface CliArgs {
   maxRedirects?: number;
   concurrency?: number;
   userAgent?: string;
+}
+
+const ROBOTS_ERROR_POLICIES: readonly RobotsErrorPolicy[] = ['allow', 'deny', 'throw'];
+
+/** Narrows an untrusted value to a policy, or null so the caller can report it. */
+function toRobotsErrorPolicy(value: unknown): RobotsErrorPolicy | null {
+  return ROBOTS_ERROR_POLICIES.includes(value as RobotsErrorPolicy)
+    ? (value as RobotsErrorPolicy)
+    : null;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -97,6 +112,19 @@ function parseArgs(argv: string[]): CliArgs {
       case '--fail-on-robots-error':
         args.failOnRobotsError = true;
         break;
+      case '--on-robots-error': {
+        const raw = argv[++i];
+        const policy = toRobotsErrorPolicy(raw);
+        if (!policy) {
+          console.error(
+            `Invalid --on-robots-error value: ${raw ?? '(missing)'}. ` +
+            `Expected one of: ${ROBOTS_ERROR_POLICIES.join(', ')}.`,
+          );
+          process.exit(1);
+        }
+        args.onRobotsError = policy;
+        break;
+      }
       case '--page-size':
         args.pageSize = parseInt(argv[++i]!, 10);
         break;
@@ -204,9 +232,26 @@ async function main(): Promise<void> {
     (args.userAgent ?? rawOptions.userAgent as string | undefined) ?? 'shopify-scraper/1.0'
   );
 
+  // Reject a bad `onRobotsError` rather than silently falling back to the
+  // default: a config that asks to fail open must not quietly fail closed.
+  let configRobotsPolicy: RobotsErrorPolicy | undefined;
+  if (rawOptions.onRobotsError !== undefined) {
+    const policy = toRobotsErrorPolicy(rawOptions.onRobotsError);
+    if (!policy) {
+      console.error(
+        `Invalid options.onRobotsError in config: ${JSON.stringify(rawOptions.onRobotsError)}. ` +
+        `Expected one of: ${ROBOTS_ERROR_POLICIES.join(', ')}.`,
+      );
+      process.exit(1);
+    }
+    configRobotsPolicy = policy;
+  }
+
   const options = {
     respectRobots: args.noRobots ? false : (rawOptions.respectRobots as boolean | undefined ?? true),
     failOnRobotsError: args.failOnRobotsError ?? (rawOptions.failOnRobotsError as boolean | undefined ?? false),
+    // Left undefined when unset so `scrape()` can apply the legacy-boolean fallback.
+    onRobotsError: args.onRobotsError ?? configRobotsPolicy,
     userAgent,
     pageDelayMs: (args.pageDelay ?? rawOptions.pageDelayMs as number | undefined) ?? 3000,
     storeDelayMs: (args.storeDelay ?? rawOptions.storeDelayMs as number | undefined) ?? 5000,

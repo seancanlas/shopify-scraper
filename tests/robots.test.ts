@@ -92,6 +92,20 @@ describe('RFC 9309 conformance', () => {
     expect(canFetch('User-agent: *\nDisallow: /admin # staff', 'my-bot', '/admin')).toBe(false);
   });
 
+  it('stays correct once the pattern cache starts evicting', () => {
+    // The compiled-pattern cache is bounded (LRU), so a robots.txt with more
+    // distinct patterns than the limit forces eviction mid-evaluation. Results
+    // must not depend on what happens to be cached.
+    const patterns = Array.from({ length: 1_500 }, (_, i) => `Disallow: /bulk-${i}/`);
+    const robotsTxt = `User-agent: *\n${patterns.join('\n')}`;
+
+    expect(canFetch(robotsTxt, 'my-bot', '/bulk-0/page')).toBe(false);
+    expect(canFetch(robotsTxt, 'my-bot', '/bulk-1499/page')).toBe(false);
+    expect(canFetch(robotsTxt, 'my-bot', '/bulk-1500/page')).toBe(true);
+    // Re-check the first pattern: it was evicted during the pass above.
+    expect(canFetch(robotsTxt, 'my-bot', '/bulk-0/page')).toBe(false);
+  });
+
   it('reads Crawl-delay and Sitemap directives', () => {
     const robotsTxt = 'User-agent: *\nCrawl-delay: 10\nDisallow:\n\nSitemap: https://s/sitemap.xml';
     expect(crawlDelayFor(robotsTxt, 'my-bot')).toBe(10);

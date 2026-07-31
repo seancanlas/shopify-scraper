@@ -55,6 +55,8 @@ shopify-scraper --urls "https://<your-store>.myshopify.com/collections/all" --in
 | `--config <file>` | Path to JSON config file | — |
 | `--output <file>` | Write JSON output to file | stdout |
 | `--no-robots` | Skip robots.txt check | false |
+| `--on-robots-error <mode>` | How to treat an indeterminate robots.txt fetch: `allow`, `deny`, or `throw` | `deny` |
+| `--fail-on-robots-error` | Deprecated alias for `--on-robots-error throw` | false |
 | `--include <term>` | Only include matching products (repeatable) | — |
 | `--exclude <term>` | Exclude matching products (repeatable) | — |
 | `--page-size <n>` | Products per page | 250 |
@@ -76,6 +78,7 @@ When using `--config`, provide a JSON file with this structure:
   ],
   "options": {
     "respectRobots": true,
+    "onRobotsError": "deny",
     "pageDelayMs": 3000,
     "storeDelayMs": 5000,
     "pageSize": 250,
@@ -85,6 +88,25 @@ When using `--config`, provide a JSON file with this structure:
   }
 }
 ```
+
+### robots.txt Error Handling
+
+`respectRobots` decides *whether* to check robots.txt. `onRobotsError` decides what
+happens when that check comes back **indeterminate** — an auth failure, a rate limit,
+a server error, or an unreachable host:
+
+| Mode | Behaviour |
+|---|---|
+| `deny` (default) | Skip the store. A transient 502 is not permission to crawl a site that may well disallow it. |
+| `allow` | Crawl anyway. Choose this when a flaky robots.txt fetch silently dropping a target is worse than the occasional over-fetch — for example a recurring job that would treat a skipped store's records as delisted. Note this also covers 401, 403, and 429. |
+| `throw` | Abort the scrape and re-raise, leaving the decision to the caller. |
+
+This governs indeterminate outcomes only. A robots.txt that parses is always obeyed,
+and a genuine "no robots.txt" (404 and friends) always allows everything.
+
+> The older `failOnRobotsError` boolean is deprecated. It still works — `true` maps to
+> `throw`, `false` to `deny` — but it cannot express `allow`. `onRobotsError` wins when
+> both are set.
 
 ## Example Config
 
@@ -129,7 +151,9 @@ The main entry point. Scrapes all provided Shopify collection URLs and returns t
 - **`ScraperConfig`** — Input configuration (URLs + options)
 - **`ScrapeResult`** — Output result (products + stats + errors)
 - **`ScraperOptions`** — Behavioural options (delays, filtering, robots.txt, etc.)
+- **`RobotsErrorPolicy`** — `'allow' | 'deny' | 'throw'`; see [robots.txt Error Handling](#robotstxt-error-handling)
 - **`ShopifyProduct`** — Raw Shopify product object (identity of the Shopify API)
+- **`ShopifyOption`**, **`ShopifyVariant`**, **`ShopifyImage`** — Nested product structures
 
 ## License
 
