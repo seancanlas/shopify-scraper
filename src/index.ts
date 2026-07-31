@@ -10,6 +10,7 @@ export type {
   ScrapeResult,
   ScrapeError,
   Logger,
+  RobotsErrorPolicy,
 } from './types.js';
 export { filterProducts } from './filter.js';
 export { canFetch, canFetchAsync } from './robots.js';
