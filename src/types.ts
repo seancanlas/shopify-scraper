@@ -64,12 +64,34 @@ export interface ShopifyProductsResponse {
   products: ShopifyProduct[];
 }
 
+/**
+ * What to do when the robots policy cannot be determined — an auth failure, a
+ * rate limit, a server error, or an unreachable host.
+ *
+ * - `'deny'` (default) fails closed: a transient 502 is not permission to crawl
+ *   a site that may well disallow it.
+ * - `'allow'` fails open. Choose this when a flaky robots.txt fetch silently
+ *   dropping a target is worse than the occasional over-fetch — for example a
+ *   recurring job that would treat a skipped site's records as deleted.
+ * - `'throw'` re-raises, leaving the decision to the caller.
+ *
+ * This governs *indeterminate* outcomes only. A genuine "no robots.txt" (404
+ * and friends) always allows everything, and a policy that parses is always
+ * obeyed.
+ */
+export type RobotsErrorPolicy = 'allow' | 'deny' | 'throw';
+
 /** Options that control how the scraper behaves */
 export interface ScraperOptions {
   /** Respect robots.txt before scraping (default: true) */
   respectRobots?: boolean;
-  /** If true, throw on robots.txt fetch errors instead of allowing (default: false) */
+  /** @deprecated Use `onRobotsError: 'throw'` instead. */
   failOnRobotsError?: boolean;
+  /**
+   * How to resolve an indeterminate robots.txt fetch (default: `'deny'`).
+   * Takes precedence over `failOnRobotsError`.
+   */
+  onRobotsError?: RobotsErrorPolicy;
   /** Custom User-Agent header sent with every request */
   userAgent?: string;
   /** Delay in milliseconds between page requests (default: 3000) */

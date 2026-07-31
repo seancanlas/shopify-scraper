@@ -146,7 +146,7 @@ async function scrapeCollection(
       '/products.json',
       options.userAgent,
       options.timeoutMs,
-      options.failOnRobotsError,
+      options.onRobotsError,
       options.logger,
     );
     if (!allowed) {
@@ -247,6 +247,11 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
   const options = {
     respectRobots: config.options?.respectRobots ?? true,
     failOnRobotsError: config.options?.failOnRobotsError ?? false,
+    // `onRobotsError` supersedes the older boolean, which only ever expressed
+    // throw-vs-deny and had no way to ask for fail-open.
+    onRobotsError:
+      config.options?.onRobotsError ??
+      (config.options?.failOnRobotsError ? 'throw' : 'deny'),
     userAgent: config.options?.userAgent ?? DEFAULT_USER_AGENT,
     pageDelayMs: config.options?.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS,
     storeDelayMs: config.options?.storeDelayMs ?? DEFAULT_STORE_DELAY_MS,

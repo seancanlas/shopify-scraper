@@ -158,3 +158,86 @@ describe('canFetchAsync', () => {
     expect(result).toBe(true);
   });
 });
+
+describe('canFetchAsync — RobotsErrorPolicy', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const networkError = () => new Error('ENOTFOUND');
+  const serverError = () =>
+    Object.assign(new Error('Bad Gateway'), { response: { status: 502 } });
+
+  describe.each([
+    ['a network error', networkError],
+    ['a 502', serverError],
+  ])('on %s', (_label, makeError) => {
+    it("'allow' fails open", async () => {
+      const axios = await import('axios');
+      axios.default.get.mockRejectedValue(makeError());
+      await expect(
+        canFetchAsync('https://example.com', '/products.json', 'my-bot', 100, 'allow'),
+      ).resolves.toBe(true);
+    });
+
+    it("'deny' fails closed", async () => {
+      const axios = await import('axios');
+      axios.default.get.mockRejectedValue(makeError());
+      await expect(
+        canFetchAsync('https://example.com', '/products.json', 'my-bot', 100, 'deny'),
+      ).resolves.toBe(false);
+    });
+
+    it("'throw' re-raises", async () => {
+      const axios = await import('axios');
+      axios.default.get.mockRejectedValue(makeError());
+      await expect(
+        canFetchAsync('https://example.com', '/products.json', 'my-bot', 100, 'throw'),
+      ).rejects.toThrow();
+    });
+
+    it('defaults to deny when no policy is given', async () => {
+      const axios = await import('axios');
+      axios.default.get.mockRejectedValue(makeError());
+      await expect(
+        canFetchAsync('https://example.com', '/products.json', 'my-bot', 100),
+      ).resolves.toBe(false);
+    });
+  });
+
+  it("'allow' does not override a policy that actually parsed", async () => {
+    // Fail-open only covers *indeterminate* outcomes. A reachable robots.txt
+    // that disallows the path is still obeyed.
+    const axios = await import('axios');
+    axios.default.get.mockResolvedValue({ data: 'User-agent: *\nDisallow: /products.json' });
+    await expect(
+      canFetchAsync('https://example.com', '/products.json', 'my-bot', 5000, 'allow'),
+    ).resolves.toBe(false);
+  });
+
+  it("'deny' still allows a genuinely absent robots.txt (404)", async () => {
+    const axios = await import('axios');
+    axios.default.get.mockRejectedValue(
+      Object.assign(new Error('Not Found'), { response: { status: 404 } }),
+    );
+    await expect(
+      canFetchAsync('https://example.com', '/products.json', 'my-bot', 5000, 'deny'),
+    ).resolves.toBe(true);
+  });
+
+  it('maps the legacy failOnError=true boolean to throw', async () => {
+    const axios = await import('axios');
+    axios.default.get.mockRejectedValue(networkError());
+    await expect(
+      canFetchAsync('https://example.com', '/products.json', 'my-bot', 100, true),
+    ).rejects.toThrow('ENOTFOUND');
+  });
+
+  it('maps the legacy failOnError=false boolean to deny', async () => {
+    const axios = await import('axios');
+    axios.default.get.mockRejectedValue(networkError());
+    await expect(
+      canFetchAsync('https://example.com', '/products.json', 'my-bot', 100, false),
+    ).resolves.toBe(false);
+  });
+});

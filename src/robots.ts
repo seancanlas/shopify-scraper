@@ -13,6 +13,7 @@
  * - Paths may contain `*` wildcards and a `$` end anchor.
  */
 import { createLogger } from './logger.js';
+import type { RobotsErrorPolicy } from './types.js';
 
 export type RobotsRuleType = 'allow' | 'disallow';
 
@@ -150,13 +151,25 @@ function patternToRegExp(pattern: string): RegExp {
   return new RegExp(`^${source}${anchored ? '$' : ''}`);
 }
 
+/** Pattern cache to avoid recompiling identical patterns. */
+const patternCache = new Map<string, RegExp>();
+
+/** Gets a compiled RegExp for a pattern, using the cache. */
+function getPatternRegExp(pattern: string): RegExp {
+  const cached = patternCache.get(pattern);
+  if (cached) return cached;
+  const re = patternToRegExp(pattern);
+  patternCache.set(pattern, re);
+  return re;
+}
+
 interface RuleMatch {
   type: RobotsRuleType;
   specificity: number;
 }
 
 function matchRule(rule: RobotsRule, path: string): RuleMatch | null {
-  if (!patternToRegExp(rule.pattern).test(path)) return null;
+  if (!getPatternRegExp(rule.pattern).test(path)) return null;
   // RFC 9309 ranks by the length of the pattern, not the length of the match.
   return { type: rule.type, specificity: rule.pattern.length };
 }
@@ -227,23 +240,40 @@ export function robotsOutcomeForStatus(status: number): RobotsOutcome {
   return 'disallow-all';
 }
 
+/** Accepts the legacy `failOnError` boolean alongside the named policies. */
+function normalisePolicy(value: RobotsErrorPolicy | boolean | undefined): RobotsErrorPolicy {
+  if (value === true) return 'throw';
+  if (value === false || value === undefined) return 'deny';
+  return value;
+}
+
 /**
  * Fetches the robots.txt for a given origin and checks whether a path is allowed.
  *
- * Fails **closed**: if the policy cannot be determined — an auth failure, rate
- * limit, server error, or an unreachable host — this returns false rather than
- * assuming permission. Only a genuine "no robots.txt" (404 and friends) allows
- * everything. Set `failOnError` to throw on those cases instead.
+ * Indeterminate policies are resolved by `onError`, which defaults to `'deny'`
+ * (fail closed). See {@link RobotsErrorPolicy}.
  */
 export async function canFetchAsync(
   origin: string,
   path: string,
   userAgent: string,
   timeoutMs?: number,
-  failOnError?: boolean,
+  onError?: RobotsErrorPolicy | boolean,
   logger?: ReturnType<typeof createLogger>,
 ): Promise<boolean> {
+  const policy = normalisePolicy(onError);
   const robotsUrl = `${origin.replace(/\/+$/, '')}/robots.txt`;
+
+  /** Resolves an outcome we could not determine, per `policy`. */
+  const indeterminate = (reason: string, cause: unknown): boolean => {
+    if (policy === 'throw') {
+      throw cause instanceof Error ? cause : new Error(`${robotsUrl}: ${reason}`);
+    }
+    const verdict = policy === 'allow' ? 'allowed' : 'disallowed';
+    logger?.warn(`${reason}; treating as ${verdict}`);
+    return policy === 'allow';
+  };
+
   try {
     const axios = (await import('axios')).default;
     const response = await axios.get<string>(robotsUrl, {
@@ -255,10 +285,7 @@ export async function canFetchAsync(
     const outcome = robotsOutcomeForStatus(response.status ?? 200);
     if (outcome === 'allow-all') return true;
     if (outcome === 'disallow-all') {
-      logger?.warn(
-        `robots.txt at ${robotsUrl} returned ${response.status}; treating as disallowed`,
-      );
-      return false;
+      return indeterminate(`robots.txt at ${robotsUrl} returned ${response.status}`, undefined);
     }
     return canFetch(response.data, userAgent, path);
   } catch (err: unknown) {
@@ -277,13 +304,7 @@ export async function canFetchAsync(
     }
 
     // Anything else leaves the policy unknown.
-    if (logger) {
-      const msg = err instanceof Error ? err.message : String(err);
-      logger.warn(`Failed to fetch robots.txt from ${origin}: ${msg}; treating as disallowed`);
-    }
-    if (failOnError) {
-      throw err;
-    }
-    return false;
+    const msg = err instanceof Error ? err.message : String(err);
+    return indeterminate(`Failed to fetch robots.txt from ${origin}: ${msg}`, err);
   }
 }
