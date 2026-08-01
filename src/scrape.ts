@@ -127,11 +127,12 @@ async function scrapeCollection(
   collectionUrl: string,
   options: InternalOptions,
   urlErrors: ScrapeError[],
-): Promise<{ products: ShopifyProduct[]; pagesFetched: number }> {
+): Promise<{ products: ShopifyProduct[]; pagesFetched: number; truncated: boolean }> {
   const products: ShopifyProduct[] = [];
   let page = 1;
   let hasMore = true;
   let pagesFetched = 0;
+  let truncated = false;
   const baseUrl = collectionUrl.replace(/\/+$/, '');
   const productsBaseUrl = `${baseUrl}/products.json`;
 
@@ -151,7 +152,7 @@ async function scrapeCollection(
     );
     if (!allowed) {
       options.logger.warn(`Skipping ${baseUrl}: products.json disallowed by robots.txt`);
-      return { products: [], pagesFetched: 0 };
+      return { products: [], pagesFetched: 0, truncated: false };
     }
     options.logger.log(`robots.txt allows scraping`);
   }
@@ -208,6 +209,24 @@ async function scrapeCollection(
       }
     } catch (err: unknown) {
       const axiosErr = isAxiosError(err) ? err : null;
+
+      // Shopify caps pagination on the public products.json endpoint: asking
+      // for a page past the end answers 400 rather than an empty array. Once
+      // at least one page has come back, that 400 marks the end of what this
+      // endpoint will hand over, not a failure — recording it as an error
+      // would flag every large collection as broken on an otherwise clean
+      // scrape. A 400 on the very first page is still a real error (a bad
+      // URL, a malformed request) and is recorded as one.
+      if (axiosErr?.response?.status === 400 && pagesFetched > 0) {
+        truncated = true;
+        options.logger.warn(
+          `Page ${page} of ${baseUrl} returned 400 after ${pagesFetched} page(s); ` +
+          `treating as the end of what this endpoint will return. Products beyond ` +
+          `this point, if any, were not fetched.`,
+        );
+        break;
+      }
+
       const message = axiosErr?.message ?? (err instanceof Error ? err.message : String(err));
       const scrapeError: ScrapeError = {
         url,
@@ -222,7 +241,7 @@ async function scrapeCollection(
     }
   }
 
-  return { products, pagesFetched };
+  return { products, pagesFetched, truncated };
 }
 
 /**
@@ -271,6 +290,10 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
   const allProducts: ShopifyProduct[] = [];
   const errors: ScrapeError[] = [];
   let totalPagesFetched = 0;
+  // True if any URL was cut off at Shopify's pagination ceiling. The overall
+  // result is only as complete as its least complete collection, so this is
+  // an OR across every URL scraped, not just the last one.
+  let anyTruncated = false;
 
   // Process URLs with optional concurrency
   if (options.concurrency > 1 && urls.length > 1) {
@@ -285,9 +308,10 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
       while (queue.length > 0) {
         const url = queue.shift()!;
         options.logger.log(`Processing URL: ${url}`);
-        const { products, pagesFetched } = await scrapeCollection(url, options, errors);
+        const { products, pagesFetched, truncated } = await scrapeCollection(url, options, errors);
         allProducts.push(...products);
         totalPagesFetched += pagesFetched;
+        anyTruncated = anyTruncated || truncated;
         if (options.storeDelayMs > 0 && queue.length > 0) {
           options.logger.log(`Waiting ${options.storeDelayMs / 1000}s before next URL batch...`);
           await delayMs(options.storeDelayMs, options.signal);
@@ -302,9 +326,10 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
       const url = urls[i]!;
       options.logger.log(`Processing URL ${i + 1} of ${urls.length}: ${url}`);
 
-      const { products, pagesFetched } = await scrapeCollection(url, options, errors);
+      const { products, pagesFetched, truncated } = await scrapeCollection(url, options, errors);
       allProducts.push(...products);
       totalPagesFetched += pagesFetched;
+      anyTruncated = anyTruncated || truncated;
 
       if (i < urls.length - 1) {
         options.logger.log(`Waiting ${options.storeDelayMs / 1000}s before next URL batch...`);
@@ -326,12 +351,14 @@ export async function scrape(config: ScraperConfig): Promise<ScrapeResult> {
     productsReturned: filteredProducts.length,
     productsFiltered: filteredCount,
     errors,
+    truncated: anyTruncated,
   };
 
   options.logger.log(
     `Scrape complete: ${result.productsReturned} products returned, ` +
     `${result.productsFiltered} filtered, ${result.pagesFetched} pages, ` +
-    `${result.errors.length} errors`,
+    `${result.errors.length} errors` +
+    (result.truncated ? ' (truncated: hit the provider page limit)' : ''),
   );
 
   return result;

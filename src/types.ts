@@ -148,6 +148,15 @@ export interface ScrapeResult {
   productsFiltered: number;
   /** Any errors encountered during scraping (non-fatal) */
   errors: ScrapeError[];
+  /**
+   * True when pagination stopped at Shopify's page-count ceiling on the
+   * public products.json endpoint (currently page 100, 25,000 products at
+   * the max page size) rather than at the actual end of a collection. The
+   * product list is then a prefix, not the whole collection — callers that
+   * delete records absent from a scrape result must not treat a truncated
+   * result as authoritative for what still exists.
+   */
+  truncated: boolean;
 }
 
 export interface ScrapeError {
